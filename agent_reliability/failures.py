@@ -6,6 +6,9 @@ from enum import Enum
 
 class FailureCategory(str, Enum):
     AGENT_ERROR = "AGENT_ERROR"
+    EVALUATOR_ERROR = "EVALUATOR_ERROR"
+    MISSING_TOOL_TRACE = "MISSING_TOOL_TRACE"
+    JUDGE_MISMATCH = "JUDGE_MISMATCH"
     OUTPUT_MISMATCH = "OUTPUT_MISMATCH"
     STRUCTURED_OUTPUT_ERROR = "STRUCTURED_OUTPUT_ERROR"
     TOOL_SELECTION_ERROR = "TOOL_SELECTION_ERROR"
@@ -26,32 +29,33 @@ def classify_failure(message: str) -> Failure:
     text = message.lower()
     if text.startswith("agent error:"):
         return Failure(FailureCategory.AGENT_ERROR, message, "HIGH")
-    if "tool call failed" in text:
+    if text.startswith("evaluator error:"):
+        return Failure(FailureCategory.EVALUATOR_ERROR, message, "HIGH")
+    if text.startswith("missing tool trace:"):
+        return Failure(FailureCategory.MISSING_TOOL_TRACE, message, "HIGH")
+    if text.startswith("judge score"):
+        return Failure(FailureCategory.JUDGE_MISMATCH, message)
+    if text.startswith("tool call failed:"):
         return Failure(FailureCategory.TOOL_EXECUTION_ERROR, message, "HIGH")
 
     # Argument mismatches are checked before selection because a wrong tool call
     # can also carry incorrect arguments; both diagnostics should be preserved.
-    if "tool call #" in text and "argument" in text:
+    if text.startswith("tool call #") and " argument " in text.split(":", 1)[0]:
         return Failure(FailureCategory.TOOL_ARGUMENT_ERROR, message, "HIGH")
 
     # Tool-selection failures include a wrong tool name at a specific call index
     # as well as missing/unexpected tool-call counts or names.
     if (
-        ("expected exactly" in text and "tool call" in text)
-        or "expected tool" in text
-        or "missing expected tool call" in text
-        or ("tool call #" in text and "expected " in text and ", got " in text)
+        (text.startswith("expected exactly") and "tool call" in text)
+        or text.startswith(("expected tool", "missing expected tool call"))
+        or (text.startswith("tool call #") and "expected " in text and ", got " in text)
     ):
         return Failure(FailureCategory.TOOL_SELECTION_ERROR, message, "HIGH")
 
-    if "structured json" in text or "required key" in text or "expected json" in text:
+    if text.startswith(("expected structured json", "required_keys", "missing required key", "expected json")):
         return Failure(FailureCategory.STRUCTURED_OUTPUT_ERROR, message, "HIGH")
-    if (
-        "missing expected text" in text
-        or "expected exact output" in text
-        or "regex did not match" in text
-        or "invalid regex" in text
-    ):
+    if text.startswith(("missing expected text", "expected exact output",
+                        "regex did not match", "invalid regex")):
         return Failure(FailureCategory.OUTPUT_MISMATCH, message, "MEDIUM")
     return Failure(FailureCategory.UNKNOWN, message, "MEDIUM")
 

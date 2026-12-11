@@ -42,33 +42,43 @@ Agents can fail intermittently, choose the wrong tool, send incorrect arguments,
 Test cases → Agent → Repeated runs → Assertions → Failure analysis → Regression gate
 ```
 
-## 30-second demo
+## Run the local demo
 
-Requires Python 3.10+.
+Requires Python 3.10 or newer. The sample is a simulated order-support agent backed by a read-only fixture. It uses no model, API key, or external service.
 
 ```bash
 git clone https://github.com/MrRex168/agent-reliability-toolkit.git
 cd agent-reliability-toolkit
 python -m venv .venv
 source .venv/bin/activate
-pip install -e .
-agent-reliability eval examples/unreliable_cases.yaml --runs 20
+python -m pip install '.[dashboard]'
+python -m agent_reliability.cli eval examples/support_cases.yaml --runs 8 --json baseline.json
+python -m agent_reliability.cli eval examples/support_cases.yaml --runs 8 \
+  --agent examples.support_agent:improved --json current.json --baseline baseline.json
 ```
 
-The included demo agent is intentionally unreliable: some requests fail intermittently. Repeated evaluation exposes failures that a single successful demo would hide.
+| Simulated version | Shipped order | Pending order | Overall success / reliability | Consistency |
+|---|---:|---:|---:|---:|
+| Baseline | 6/8 | 6/8 | 75% | 0% |
+| Improved | 8/8 | 8/8 | 100% | 100% |
 
-You should see a report containing task success, consistency, latency, reliability, and categorized failures.
-
-### See the dashboard
-
-Install the optional dashboard dependency:
+Every fourth lookup per order in the baseline uses the wrong ID. The report exposes both the incorrect tool argument and the incorrect structured response. The improved version passes the regression gate. To exercise the failing gate, compare the default agent against the improved report:
 
 ```bash
-pip install -e '.[dashboard]'
+python -m agent_reliability.cli eval examples/support_cases.yaml --runs 8 --baseline current.json
+```
+
+This command exits with status 1 and identifies both case regressions.
+
+### View the reports in the dashboard
+
+```bash
+agent-reliability history save baseline.json --agent order-support --version baseline
+agent-reliability history save current.json --agent order-support --version improved
 agent-reliability dashboard
 ```
 
-The local dashboard shows evaluation history, reliability trends, individual runs, failure categories, and baseline/current comparisons.
+Open `http://127.0.0.1:5000` locally. With a fresh history database, use `/compare/1/2` to see the comparison. Otherwise use the IDs printed by the save commands. See [dashboard documentation](docs/dashboard.md).
 
 ## What it checks
 
@@ -88,12 +98,23 @@ The local dashboard shows evaluation history, reliability trends, individual run
 - **Framework adapters** — LangChain, LangGraph, and generic MCP traces
 - **JSON export** — machine-readable reports for CI and custom tooling
 
-## Quick start
+## Connect your own agent
 
-Create an evaluation YAML file:
+From the directory where you will run the evaluation, create `my_agent.py`:
+
+```python
+class MyAgent:
+    def run(self, prompt: str):
+        return "Hello! How can I help?"
+
+
+agent = MyAgent()
+```
+
+Replace the example response with a call to your agent. Expose a synchronous `run(prompt)` method and return a string, a JSON-compatible value, or a `ToolTrace`. Use a dictionary for structured objects. Create `cases.yaml` alongside the module:
 
 ```yaml
-agent: examples.agent:agent
+agent: my_agent:agent
 cases:
   - id: greeting
     input: "Say hello"
@@ -101,32 +122,21 @@ cases:
       contains: ["hello"]
 ```
 
-Run it repeatedly:
-
 ```bash
-agent-reliability eval cases.yaml --runs 10
+python -m agent_reliability.cli eval cases.yaml --runs 10 --json report.json
 ```
 
-Export a report:
+Run the module command from your project directory so Python can import `my_agent` and the bundled examples. The `agent-reliability` executable also works when the specified agent module is installed or otherwise importable. The CLI reports per-case success and categorized diagnostics. Use unique case IDs and at least one supported assertion per case. Only load agent modules and test configuration you trust because importing an agent executes its module code.
 
-```bash
-agent-reliability eval cases.yaml --runs 10 --json report.json
-```
+The runner invokes the same agent instance sequentially. Reset conversation state or create a fresh underlying session in your adapter when you need independent trials. Wrap async agents behind a synchronous adapter. The toolkit has no built-in timeouts or side-effect isolation. Use mocks or a sandbox, avoid production credentials and write-enabled tools, and treat exported output and diagnostics as potentially sensitive.
 
 ## Regression testing
 
-Compare a new evaluation with a known-good JSON baseline:
+Generate both reports with the same case IDs, prompts, assertions, and number of runs. Keep the same judge and evaluator configuration when comparing agent versions. The report fingerprints case definitions and cannot detect changes to external models, tools, fixtures, or evaluator implementations.
 
-```bash
-agent-reliability eval cases.yaml \
-  --runs 20 \
-  --json current.json \
-  --baseline baseline.json
-```
+The gate checks overall and per-case success. `--threshold` sets the maximum allowed drop in percentage points from 0 to 100. The CLI exits with status 1 on a detected regression and status 2 on an invalid or incompatible comparison. Additional and fewer failures are summed from net failed-run changes per case, which lets opposing changes remain visible.
 
-By default, any metric drop is treated as a regression and the command exits with status `1`. Use `--threshold` when a small metric drop is acceptable.
-
-This makes the toolkit useful as a lightweight CI quality gate for agent changes.
+Existing v1.0.x reports, including `examples/baseline.json`, remain readable in history and the dashboard. Regenerate baselines with v1.1.0 before comparing them. The earlier reports use a different score and lack case fingerprints.
 
 ## Evaluation history
 
@@ -177,7 +187,7 @@ agent = LangGraphAdapter(my_graph)
 report = evaluate_cases(agent, cases, runs_per_test=20)
 ```
 
-For custom graph state, provide `input_builder` and `output_parser`.
+For custom graph state, provide `input_builder` and `output_parser`. LangChain and LangGraph adapters normalize inputs and outputs. Supply a parser that returns a `ToolTrace` from records your application collects to enable tool assertions.
 
 ### MCP
 
@@ -203,7 +213,7 @@ expected:
   tool_call_mode: exact
 ```
 
-The evaluator can detect wrong tools, missing calls, unexpected arguments, call-order problems, and failed tool executions.
+Tool assertions require an explicit `ToolTrace`. Use `ToolRecorder` to record calls made through its wrapper, or normalize traces your application already collects. `tool_names` requires each listed name anywhere in the trace. `tool_calls` defaults to `contains` and matches an ordered subsequence of distinct calls. `exact` additionally requires the same call count and positions. Each listed argument must be present and equal to the expected value, including explicit null, and extra argument keys are allowed. Failed calls in a supplied trace fail the run.
 
 ## Regex evaluation
 
@@ -213,11 +223,11 @@ expected:
     - "order \\d+ is shipped\\.?"
 ```
 
-Patterns are matched case-insensitively with multiline support. Invalid patterns become evaluation failures rather than crashing the run.
+Patterns are matched case-insensitively with multiline support. Invalid patterns are rejected during case validation before the agent runs.
 
 ## LLM-as-a-judge
 
-Bring your own model/provider. The toolkit handles criteria, thresholds, repeated evaluation, and failure reporting without hard-coding an LLM vendor.
+Bring your own model/provider. Configure the judge through the Python API. A judge assertion without a configured judge fails, including in the default CLI. Judge calls can add latency, cost, and variability, and may send agent output to the configured provider. Pin the model and criteria for version comparisons.
 
 ```python
 from agent_reliability import BasicEvaluator, LLMJudgeEvaluator, evaluate_cases
@@ -254,6 +264,9 @@ Failures are classified automatically so you can see *why* an agent failed, not 
 | Category | Meaning |
 |---|---|
 | `AGENT_ERROR` | The agent raised an exception |
+| `EVALUATOR_ERROR` | An evaluator could not complete an assertion |
+| `JUDGE_MISMATCH` | The judge score fell below its threshold |
+| `MISSING_TOOL_TRACE` | A tool assertion had no execution trace |
 | `OUTPUT_MISMATCH` | Text or exact output did not match |
 | `STRUCTURED_OUTPUT_ERROR` | JSON/object structure did not match |
 | `TOOL_SELECTION_ERROR` | The wrong or missing tool was selected |
@@ -263,13 +276,10 @@ Failures are classified automatically so you can see *why* an agent failed, not 
 
 ## Reliability score
 
-The baseline score is intentionally transparent:
+v1.1.0 reports use `scoring_version: 2`.
 
-- **Task success** = successful runs / total runs
-- **Consistency** = test cases with identical pass/fail outcomes across all repeated runs / total test cases
-- **Reliability score** = average of task success and consistency
-
-This is an engineering baseline, not a safety certification or guarantee of production readiness.
+- **Reliability score and task success** are both successful runs divided by total runs, on a 0–100 scale. An agent that fails every run scores zero.
+- **Consistency** is the percentage of test cases whose runs all had the same pass/fail outcome. Both all-pass and all-fail cases count as consistent. With one run per case this is always 100%. The gate reports consistency for context and gates on success rates.
 
 ## Architecture
 

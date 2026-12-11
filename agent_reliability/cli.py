@@ -10,7 +10,8 @@ import yaml
 
 from .core import evaluate_cases
 from .history import EvaluationHistory
-from .regression import compare_reports
+from .regression import compare_reports, validate_threshold
+from .validation import case_fingerprints
 
 
 def _load_symbol(spec: str) -> Any:
@@ -18,19 +19,37 @@ def _load_symbol(spec: str) -> Any:
     return getattr(importlib.import_module(module_name), symbol)
 
 
-def _load_cases(path: Path) -> tuple[Any, list[dict[str, Any]]]:
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if isinstance(data, dict):
-        agent_spec = data.get("agent")
-        cases = data.get("cases", [])
-    else:
-        agent_spec = None
-        cases = data or []
-    if not agent_spec:
-        raise ValueError("Test file must define an 'agent: module:symbol' entry")
-    if not isinstance(cases, list):
-        raise ValueError("'cases' must be a YAML list")
-    return _load_symbol(agent_spec), cases
+class _UniqueKeyLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        keys = set()
+        for key_node, _ in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                raise ValueError("YAML merge keys are unsupported; define assertion keys explicitly")
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                duplicate = key in keys
+                keys.add(key)
+            except TypeError as exc:
+                raise ValueError("YAML mapping keys must be scalar") from exc
+            if duplicate:
+                raise ValueError(f"duplicate YAML key: {key!r}")
+        return super().construct_mapping(node, deep=deep)
+
+
+def _load_cases(path: Path, agent_override: str | None = None) -> tuple[Any, list[dict[str, Any]]]:
+    data = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
+    if not isinstance(data, dict):
+        raise ValueError("test file must be a YAML mapping")
+    agent_spec = agent_override if agent_override is not None else data.get("agent")
+    if not isinstance(agent_spec, str) or len(agent_spec.split(":")) != 2 or not all(agent_spec.split(":")):
+        raise ValueError("agent must be specified as module:symbol")
+    cases = data.get("cases")
+    case_fingerprints(cases)
+    try:
+        agent = _load_symbol(agent_spec)
+    except Exception as exc:
+        raise ValueError(f"cannot load agent {agent_spec!r}: {exc}; check that its module is importable") from exc
+    return agent, cases
 
 
 def _print_report(report) -> None:
@@ -46,6 +65,12 @@ def _print_report(report) -> None:
     print(f"Consistency       {report.consistency:.1f}%")
     print(f"Avg latency       {report.average_latency_seconds:.3f}s")
     print(f"Reliability       {report.reliability_score:.1f}/100")
+    print("\nPer-case success")
+    successes = dict.fromkeys(report.case_fingerprints, 0)
+    for run in report.runs:
+        successes[run.test_id] += run.success
+    for test_id, count in successes.items():
+        print(f"  {test_id}: {count}/{report.runs_per_test} ({count / report.runs_per_test:.1%})")
     failures = [r for r in report.runs if not r.success]
     if failures:
         print("\nFailure Analysis")
@@ -60,10 +85,10 @@ def _print_regression(regression) -> None:
     print(f"\nRegression Check: {status}")
     print("───────────────────────────")
     for change in regression.changes:
-        marker = "REGRESSION" if change.regressed else "OK"
+        marker = "INFO" if change.metric == "consistency" else ("REGRESSION" if change.regressed else "OK")
         print(f"[{marker}] {change.metric}: {change.baseline:.1f} → {change.current:.1f} ({change.delta:+.1f})")
-    print(f"New failures       {regression.new_failures}")
-    print(f"Resolved failures  {regression.resolved_failures}")
+    print(f"Additional failures (per-case net) {regression.new_failures}")
+    print(f"Fewer failures (per-case net)      {regression.resolved_failures}")
     print(f"Allowed drop       {regression.threshold:.1f}")
 
 
@@ -84,6 +109,7 @@ def main() -> None:
 
     eval_parser = subparsers.add_parser("eval", help="Run an evaluation")
     eval_parser.add_argument("file", type=Path, help="YAML evaluation file")
+    eval_parser.add_argument("--agent", help="Override the YAML agent with module:symbol")
     eval_parser.add_argument("--runs", type=int, default=10, help="Runs per test case (default: 10)")
     eval_parser.add_argument("--json", dest="json_path", type=Path, help="Write the full report as JSON")
     eval_parser.add_argument("--baseline", type=Path, help="Compare this evaluation against a previous JSON report")
@@ -114,16 +140,28 @@ def main() -> None:
 
     args = parser.parse_args()
 
+    try:
+        _run(args)
+    except (ValueError, TypeError, OSError, yaml.YAMLError, KeyError, RecursionError, RuntimeError) as exc:
+        parser.error(str(exc))
+
+
+def _run(args):
     if args.command == "eval":
-        agent, cases = _load_cases(args.file)
+        validate_threshold(args.threshold)
+        baseline = json.loads(args.baseline.read_text(encoding="utf-8")) if args.baseline else None
+        agent, cases = _load_cases(args.file, args.agent)
         report = evaluate_cases(agent, cases, runs_per_test=args.runs)
         _print_report(report)
         report_dict = report.to_dict()
         if args.json_path:
-            args.json_path.write_text(json.dumps(report_dict, indent=2), encoding="utf-8")
+            try:
+                payload = json.dumps(report_dict, indent=2, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"cannot export JSON; agent output must be JSON-compatible: {exc}") from exc
+            args.json_path.write_text(payload, encoding="utf-8")
             print(f"\nJSON report written to {args.json_path}")
         if args.baseline:
-            baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
             regression = compare_reports(baseline, report_dict, threshold=args.threshold)
             _print_regression(regression)
             if not regression.passed:

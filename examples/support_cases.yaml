@@ -1,0 +1,24 @@
+agent: examples.support_agent:baseline
+cases:
+  - id: shipped-order
+    input: Check order 1234
+    expected:
+      json_equals:
+        order_id: "1234"
+        status: shipped
+      tool_calls:
+        - name: get_order
+          arguments:
+            order_id: "1234"
+      tool_call_mode: exact
+  - id: pending-order
+    input: Check order 5678
+    expected:
+      json_equals:
+        order_id: "5678"
+        status: pending
+      tool_calls:
+        - name: get_order
+          arguments:
+            order_id: "5678"
+      tool_call_mode: exact

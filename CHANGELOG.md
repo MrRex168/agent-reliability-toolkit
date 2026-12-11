@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented here.
 
+## [1.1.0]
+
+- Score reliability by observed task success. Report consistency separately and version the scoring method.
+- Reject invalid cases and assertions up front. Fail missing trace and judge assertions, distinguish evaluator errors, and match tool calls against explicit argument values and ordering.
+- Validate report integrity and comparison compatibility. Gate overall and per-case success and report per-case net failure changes.
+- Keep legacy reports readable in history. Regenerate v1.0.x baselines with v1.1.0 to compare them.
+- Add a deterministic order-support workflow covering JSON, tool traces, baseline comparisons, and dashboard history. Verify the installed wheel on Python 3.10–3.14 in CI.
+- Render dashboard report text as data and report incompatible comparisons without a server error.
+
 ## [1.0.1] - 2026-09-11
 
 ### Fixed

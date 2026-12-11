@@ -43,8 +43,8 @@ def test_dashboard_index_and_detail(tmp_path):
     assert b"OUTPUT_MISMATCH" in response.data
 
     response = client.get(f"/compare/{first}/{second}")
-    assert response.status_code == 200
-    assert b"REGRESSION DETECTED" in response.data
+    assert response.status_code == 400
+    assert b"Incompatible reports" in response.data
 
 
 def test_dashboard_api_and_missing_evaluation(tmp_path):
@@ -63,3 +63,42 @@ def test_dashboard_api_and_missing_evaluation(tmp_path):
 
     assert client.get("/evaluation/999").status_code == 404
     assert client.get("/api/evaluations/999").status_code == 404
+
+
+def test_report_text_is_rendered_as_data(tmp_path):
+    history = EvaluationHistory(tmp_path / "history.db")
+    payload = "{{ 54 * 677 }}"
+    data = report()
+    data["runs"][0]["output"] = "<b>unsafe</b>" + payload
+    data["runs"][0]["run_number"] = "<script>alert(1)</script>"
+    record_id = history.save(data, agent=payload)
+    client = create_app(tmp_path / "history.db").test_client()
+    for route in ("/", f"/evaluation/{record_id}"):
+        response = client.get(route)
+        assert response.status_code == 200
+        assert payload.encode() in response.data
+        assert b"36558" not in response.data
+        assert b"<script>" not in response.data
+        assert b"<b>unsafe</b>" not in response.data
+
+
+def test_dashboard_compares_compatible_reports(tmp_path):
+    from agent_reliability import evaluate_cases
+
+    class Agent:
+        output = "matched"
+
+        def run(self, prompt):
+            return self.output
+
+    db = tmp_path / "history.db"
+    history = EvaluationHistory(db)
+    agent = Agent()
+    cases = [{"id": "a", "expected": {"equals": "matched"}}]
+    baseline = history.save(evaluate_cases(agent, cases, 1).to_dict())
+    agent.output = "mismatch"
+    current = history.save(evaluate_cases(agent, cases, 1).to_dict())
+    client = create_app(db).test_client()
+    response = client.get(f"/compare/{baseline}/{current}")
+    assert response.status_code == 200
+    assert b"REGRESSION DETECTED" in response.data

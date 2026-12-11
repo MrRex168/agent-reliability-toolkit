@@ -1,20 +1,27 @@
 # Local Web Dashboard
 
-v0.9 adds a lightweight local dashboard on top of the existing SQLite evaluation history.
+The local dashboard reads saved reports from SQLite.
 
 ## Install
 
 ```bash
-pip install -e '.[dashboard]'
+python -m pip install '.[dashboard]'
 ```
 
-## Launch
+## Populate and launch
+
+From the repository root, run the simulated order-support example and save both results:
 
 ```bash
+python -m agent_reliability.cli eval examples/support_cases.yaml --runs 8 --json baseline.json
+python -m agent_reliability.cli eval examples/support_cases.yaml --runs 8 \
+  --agent examples.support_agent:improved --json current.json --baseline baseline.json
+agent-reliability history save baseline.json --agent order-support --version baseline
+agent-reliability history save current.json --agent order-support --version improved
 agent-reliability dashboard
 ```
 
-By default it binds to `127.0.0.1:5000` and reads `.agent-reliability/history.db`.
+Open `http://127.0.0.1:5000` locally. The dashboard reads `.agent-reliability/history.db` by default. Use the baseline and current IDs printed by the save commands in `/compare/<baseline_id>/<current_id>`. Historical reports remain viewable, and incompatible reports are identified on the comparison page.
 
 Use another database, host, or port when needed:
 
@@ -40,7 +47,7 @@ Endpoints:
 - `/api/evaluations` — historical evaluation summaries
 - `/api/evaluations/<id>` — full stored report
 
-The dashboard is intentionally local-first. It adds no authentication, hosted infrastructure, frontend framework, or external chart dependency. The same SQLite database used by the CLI is the source of truth.
+Keep the dashboard on loopback for local use. It has no authentication and exposes saved reports and outputs over HTTP. The same SQLite database used by the CLI is the source of truth.
 
 ## Workflow
 

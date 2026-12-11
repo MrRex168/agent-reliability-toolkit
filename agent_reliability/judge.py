@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from .validation import validate_expected
+
 
 class Judge(Protocol):
     """Provider-agnostic interface for semantic evaluation.
@@ -39,25 +41,17 @@ class LLMJudgeEvaluator:
         *,
         input_text: str = "",
     ) -> tuple[bool, list[str]]:
-        config = expected.get("judge")
-        if not config:
+        if "judge" not in expected:
             return True, []
-        if not isinstance(config, dict):
-            raise ValueError("'judge' must be a mapping")
-
-        criteria = config.get("criteria", [])
+        config = expected["judge"]
+        validate_expected({"judge": config})
+        criteria = config["criteria"]
         if isinstance(criteria, str):
             criteria = [criteria]
-        if not criteria:
-            raise ValueError("judge.criteria must contain at least one criterion")
+        threshold = config.get("threshold", 0.8)
 
-        threshold = float(config.get("threshold", 0.8))
-        if not 0.0 <= threshold <= 1.0:
-            raise ValueError("judge.threshold must be between 0 and 1")
-
-        score, explanation = self.judge.judge(output, input_text, [str(c) for c in criteria])
-        score = float(score)
-        if not 0.0 <= score <= 1.0:
+        score, explanation = self.judge.judge(output, input_text, criteria)
+        if type(score) not in (int, float) or not 0.0 <= score <= 1.0:
             raise ValueError("judge score must be between 0 and 1")
 
         if score < threshold:

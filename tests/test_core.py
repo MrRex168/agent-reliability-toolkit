@@ -41,7 +41,7 @@ def test_flaky_agent_exposes_inconsistency():
     report = evaluate_cases(FlakyAgent(), [{"id": "answer", "input": "What is the answer?", "expected": {"contains": ["42"]}}], runs_per_test=4)
     assert report.task_success == 50
     assert report.consistency == 0
-    assert report.reliability_score == 25
+    assert report.reliability_score == 50
     assert report.failed == 2
     assert report.runs[1].failure_categories[0].category == FailureCategory.OUTPUT_MISMATCH
 
@@ -88,3 +88,72 @@ def test_failure_classifier_handles_regex_mismatches():
 def test_failure_classifier_handles_invalid_regex():
     failure = classify_failure("invalid regex '[': unterminated character set")
     assert failure.category == FailureCategory.OUTPUT_MISMATCH
+
+
+def test_consistently_failing_agent_scores_zero():
+    report = evaluate_cases(StableAgent(), [{"id": "wrong", "expected": {"equals": "wrong"}}], 3)
+    assert (report.reliability_score, report.consistency, report.failed) == (0, 100, 3)
+
+
+def test_missing_trace_and_judge_both_fail():
+    expected = {"tool_names": ["lookup"], "judge": {"criteria": "correct answer"}}
+    report = evaluate_cases(StableAgent(), [{"id": "missing", "expected": expected}], 1)
+    assert not report.runs[0].success
+    assert {f.category for f in report.runs[0].failure_categories} == {
+        FailureCategory.MISSING_TOOL_TRACE, FailureCategory.EVALUATOR_ERROR,
+    }
+
+
+def test_evaluator_exception_keeps_the_output():
+    class BrokenEvaluator:
+        def evaluate(self, *args, **kwargs):
+            raise RuntimeError("bad evaluator")
+
+    report = evaluate_cases(StableAgent(), [{"id": "answer", "expected": {"contains": ["42"]}}],
+                            1, evaluator=BrokenEvaluator())
+    run = report.runs[0]
+    assert run.output == "The answer is 42."
+    assert run.failure_categories[0].category == FailureCategory.EVALUATOR_ERROR
+
+
+def test_contains_matches_ordered_distinct_calls_and_requires_null_argument_presence():
+    from agent_reliability import evaluate_tool_calls
+
+    trace = ToolTrace(None, [
+        ToolCall("unrelated"), ToolCall("lookup"), ToolCall("lookup", {"id": None}),
+        ToolCall("respond"),
+    ])
+    lookup = {"name": "lookup", "arguments": {"id": None}}
+    expected = {"tool_calls": [lookup, {"name": "respond"}]}
+    assert evaluate_tool_calls(trace, expected) == (True, [])
+    for assertion in ({"tool_calls": [lookup, lookup]},
+                      {"tool_calls": [{"name": "respond"}, lookup]},
+                      {**expected, "tool_call_mode": "exact"}):
+        assert not evaluate_tool_calls(trace, assertion)[0]
+    success, failures = evaluate_tool_calls(ToolTrace(None, [ToolCall("lookup")]), expected)
+    assert not success
+    assert classify_failure(failures[0]).category == FailureCategory.TOOL_ARGUMENT_ERROR
+
+
+def test_failed_tool_is_reported_without_explicit_tool_assertion():
+    class Agent:
+        def run(self, prompt):
+            return ToolTrace("ok", [ToolCall("lookup", success=False)])
+
+    report = evaluate_cases(Agent(), [{"id": "lookup", "expected": {"equals": "ok"}}], 1)
+    assert report.runs[0].failure_categories[0].category == FailureCategory.TOOL_EXECUTION_ERROR
+
+
+def test_json_objects_and_tool_arguments_distinguish_booleans_from_numbers():
+    class Agent:
+        def run(self, prompt):
+            return ToolTrace({"flags": [1]}, [ToolCall("lookup", {"flags": [1]})])
+
+    expected = {
+        "json_equals": {"flags": [True]},
+        "tool_calls": [{"name": "lookup", "arguments": {"flags": [True]}}],
+    }
+    report = evaluate_cases(Agent(), [{"id": "flags", "expected": expected}], 1)
+    assert {failure.category for failure in report.runs[0].failure_categories} == {
+        FailureCategory.STRUCTURED_OUTPUT_ERROR, FailureCategory.TOOL_ARGUMENT_ERROR,
+    }
