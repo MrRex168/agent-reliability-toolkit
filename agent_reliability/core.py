@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import re
 import time
 from dataclasses import asdict, dataclass, field
@@ -8,6 +9,9 @@ from typing import Any, Protocol
 from .failures import Failure, classify_failures
 from .judge import LLMJudgeEvaluator
 from .tools import ToolTrace, evaluate_tool_calls
+from .validation import case_fingerprints, validate_expected
+
+SCORING_VERSION = 2
 
 
 class Agent(Protocol):
@@ -46,6 +50,9 @@ class EvaluationReport:
     reliability_score: float
     runs: list[RunResult]
 
+    scoring_version: int = SCORING_VERSION
+    case_fingerprints: dict[str, str] = field(default_factory=dict)
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -63,17 +70,21 @@ class BasicEvaluator:
         *,
         input_text: str = "",
     ) -> tuple[bool, list[str]]:
+        return self._evaluate(output, expected, input_text=input_text, tools_handled=False)
+
+    def _evaluate(self, output, expected, *, input_text, tools_handled):
+        try:
+            validate_expected(expected)
+        except ValueError as exc:
+            return False, [f"evaluator error: {exc}"]
         failures: list[str] = []
+        if not tools_handled and ("tool_calls" in expected or "tool_names" in expected):
+            failures.append("missing tool trace: use evaluate_cases with a ToolTrace")
         for phrase in expected.get("contains", []):
             if str(phrase).lower() not in str(output).lower():
                 failures.append(f"missing expected text: {phrase!r}")
         for pattern in expected.get("regex", []):
-            try:
-                matched = re.search(str(pattern), str(output), re.IGNORECASE | re.MULTILINE)
-            except re.error as exc:
-                failures.append(f"invalid regex {pattern!r}: {exc}")
-                continue
-            if not matched:
+            if not re.search(pattern, str(output), re.IGNORECASE | re.MULTILINE):
                 failures.append(f"regex did not match: {pattern!r}")
         if "equals" in expected and output != expected["equals"]:
             failures.append(f"expected exact output {expected['equals']!r}, got {output!r}")
@@ -91,12 +102,14 @@ class BasicEvaluator:
                 for key in required_keys:
                     if key not in output:
                         failures.append(f"missing required key: {key!r}")
-        if self.judge and expected.get("judge"):
+        if "judge" in expected and self.judge is None:
+            failures.append("evaluator error: judge assertion requires a configured judge")
+        elif "judge" in expected:
             judge_success, judge_failures = self.judge.evaluate(
                 output, expected, input_text=input_text
             )
             if not judge_success:
-                failures.extend(judge_failures)
+                failures.extend(judge_failures or ["judge assertion failed"])
         return not failures, failures
 
 
@@ -110,9 +123,13 @@ def evaluate_cases(
     evaluator: Evaluator | None = None,
 ) -> EvaluationReport:
     """Run each test repeatedly and calculate reliability with failure diagnostics."""
-    if runs_per_test < 1:
+    if type(runs_per_test) is not int or runs_per_test < 1:
         raise ValueError("runs_per_test must be at least 1")
-    evaluator = evaluator or BasicEvaluator()
+    fingerprints = case_fingerprints(cases)
+    if not callable(getattr(agent, "run", None)):
+        raise ValueError("agent must expose a callable run(prompt) method")
+    if evaluator is None:
+        evaluator = BasicEvaluator()
     results: list[RunResult] = []
 
     for case in cases:
@@ -123,17 +140,39 @@ def evaluate_cases(
             started = time.perf_counter()
             try:
                 raw_output = agent.run(prompt)
-                trace = raw_output if isinstance(raw_output, ToolTrace) else None
-                output = trace.output if trace else raw_output
-                success, failures = evaluator.evaluate(output, expected, input_text=prompt)
-                if trace and (expected.get("tool_calls") or expected.get("tool_names")):
-                    tool_success, tool_failures = evaluate_tool_calls(trace, expected)
-                    success = success and tool_success
-                    failures.extend(tool_failures)
+                if inspect.isawaitable(raw_output):
+                    if inspect.iscoroutine(raw_output):
+                        raw_output.close()
+                    raise TypeError("run(prompt) must return synchronously")
             except Exception as exc:
-                output = ""
-                success = False
+                output, success = "", False
                 failures = [f"agent error: {type(exc).__name__}: {exc}"]
+            else:
+                trace = raw_output if isinstance(raw_output, ToolTrace) else None
+                output = trace.output if trace is not None else raw_output
+                try:
+                    if getattr(evaluator.evaluate, "__func__", None) is BasicEvaluator.evaluate:
+                        success, failures = evaluator._evaluate(
+                            output, expected, input_text=prompt, tools_handled=True
+                        )
+                    else:
+                        success, failures = evaluator.evaluate(output, expected, input_text=prompt)
+                    if type(success) is not bool or not isinstance(failures, list) or not all(
+                        isinstance(message, str) for message in failures
+                    ):
+                        raise TypeError("evaluator must return a boolean and a list of diagnostic strings")
+                    failures = list(failures)
+                    if not success and not failures:
+                        failures.append("evaluator error: assertion failed without a diagnostic")
+                    if trace is not None:
+                        _, tool_failures = evaluate_tool_calls(trace, expected)
+                        failures.extend(tool_failures)
+                    elif "tool_calls" in expected or "tool_names" in expected:
+                        failures.append("missing tool trace: agent must return a ToolTrace")
+                    success = success and not failures
+                except Exception as exc:
+                    success = False
+                    failures = [f"evaluator error: {type(exc).__name__}: {exc}"]
             categories = classify_failures(failures)
             results.append(
                 RunResult(
@@ -157,7 +196,6 @@ def evaluate_cases(
             consistent_tests += 1
     consistency = consistent_tests / len(cases) * 100 if cases else 0.0
     average_latency = sum(r.latency_seconds for r in results) / total if total else 0.0
-    reliability = (task_success + consistency) / 2
     return EvaluationReport(
         len(cases),
         runs_per_test,
@@ -167,6 +205,7 @@ def evaluate_cases(
         task_success,
         consistency,
         average_latency,
-        reliability,
+        task_success,
         results,
+        case_fingerprints=fingerprints,
     )

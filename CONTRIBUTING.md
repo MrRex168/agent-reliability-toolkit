@@ -11,7 +11,7 @@ git clone https://github.com/MrRex168/agent-reliability-toolkit.git
 cd agent-reliability-toolkit
 python -m venv .venv
 source .venv/bin/activate
-pip install -e '.[dev]'
+python -m pip install -e '.[dev,otel]'
 ```
 
 Run the test suite:
@@ -23,7 +23,7 @@ pytest -q
 Run the deterministic demo:
 
 ```bash
-agent-reliability eval examples/unreliable_cases.yaml --runs 20
+python -m agent_reliability.cli eval examples/support_cases.yaml --runs 8
 ```
 
 ## Pull requests

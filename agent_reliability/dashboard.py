@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from collections import Counter
 from html import escape
 from pathlib import Path
@@ -12,13 +11,13 @@ from .regression import compare_reports
 
 def _flask():
     try:
-        from flask import Flask, abort, jsonify, render_template_string
+        from flask import Flask, abort, jsonify
     except ImportError as exc:
         raise RuntimeError(
             "Dashboard dependencies are optional. Install with "
             "pip install -e '.[dashboard]'"
         ) from exc
-    return Flask, abort, jsonify, render_template_string
+    return Flask, abort, jsonify
 
 
 STYLE = """
@@ -102,9 +101,7 @@ def _failure_summary(report: dict[str, Any], failed_runs: int) -> str:
     )
 
 
-def _history_change(records: list[Any], index: int) -> tuple[str, str]:
-    current = records[index]
-    previous = next((r for r in records[index + 1:] if r.agent == current.agent), None)
+def _history_change(current, previous) -> tuple[str, str]:
     if previous is None:
         return "Baseline", "—"
     delta = float(current.reliability_score) - float(previous.reliability_score)
@@ -137,7 +134,7 @@ def _record(history: EvaluationHistory, evaluation_id: int):
 
 
 def create_app(db_path: str | Path = ".agent-reliability/history.db"):
-    Flask, abort, jsonify, render_template_string = _flask()
+    Flask, abort, jsonify = _flask()
     app = Flask(__name__)
     history = EvaluationHistory(db_path)
 
@@ -145,9 +142,22 @@ def create_app(db_path: str | Path = ".agent-reliability/history.db"):
     def index():
         records = history.list(limit=50)
         latest = records[0] if records else None
+        reports = {record.id: history.get(record.id) for record in records}
+        priors = {}
         row_parts = []
         for index, record in enumerate(records):
-            status, delta = _history_change(records, index)
+            previous = next((r for r in records[index + 1:] if r.agent == record.agent), None)
+            if previous is None:
+                status, delta = _history_change(record, None)
+            else:
+                try:
+                    compare_reports(reports[previous.id], reports[record.id])
+                except ValueError:
+                    status, delta = "Incompatible", "—"
+                    previous = None
+                else:
+                    status, delta = _history_change(record, previous)
+            priors[record.id] = previous
             status_class = status.lower()
             row_parts.append(
                 f"<tr><td><a href='/evaluation/{record.id}'>#{record.id}</a></td>"
@@ -158,7 +168,7 @@ def create_app(db_path: str | Path = ".agent-reliability/history.db"):
             )
         rows = "".join(row_parts)
         if latest:
-            previous = next((r for r in records[1:] if r.agent == latest.agent), None)
+            previous = priors[latest.id]
             reliability_change = _metric_change(latest.reliability_score, previous.reliability_score if previous else None)
             task_success_change = _metric_change(latest.task_success, previous.task_success if previous else None, "%")
             consistency_change = _metric_change(latest.consistency, previous.consistency if previous else None, "%")
@@ -176,7 +186,7 @@ def create_app(db_path: str | Path = ".agent-reliability/history.db"):
         else:
             cards = "<div class='card'><h2>No evaluations yet</h2><p class='muted'>Save an evaluation JSON report to start building history.</p><code>agent-reliability history save report.json --agent my-agent --version 1.0.0</code></div>"
             failure_analysis = ""
-        chart = f"<div class='chart'><h2>Reliability trend</h2><p class='muted'>Reliability score by saved evaluation (0–100).</p>{_trend_chart(records)}</div>" if records else ""
+        chart = f"<div class='chart'><h2>Reliability trend</h2><p class='muted'>Saved scores (0–100). History can include different agents, suites and scoring methods.</p>{_trend_chart(records)}</div>" if records else ""
         table = (
             "<section class='history-section'>"
             "<div class='history-head'><h2>Evaluation history</h2><p class='muted'>Saved evaluations with reliability changes against the prior version of the same agent.</p></div>"
@@ -185,7 +195,7 @@ def create_app(db_path: str | Path = ".agent-reliability/history.db"):
             "</div></section>"
         ) if records else ""
         body = f"<div class='nav'><h1>AI Agent Reliability</h1><p class='muted'>Evaluate, track and compare AI agent reliability over time.</p></div>{cards}<br>{chart}<br>{failure_analysis}<br>{table}"
-        return render_template_string(_page(body))
+        return _page(body)
 
     @app.get("/evaluation/<int:evaluation_id>")
     def evaluation(evaluation_id: int):
@@ -196,10 +206,10 @@ def create_app(db_path: str | Path = ".agent-reliability/history.db"):
         failures = _failure_rows(report)
         failure_counts = Counter(category for category, _, _ in failures)
         failure_html = "".join(f"<div class='failure'><span class='pill'>{escape(category)}</span> {escape(message)}</div>" for category, _, message in failures) or "<p class='muted'>No classified failures.</p>"
-        run_rows = "".join(f"<tr><td>{escape(str(r.get('test_id','')))}</td><td>{r.get('run_number','')}</td><td>{'PASS' if r.get('success') else 'FAIL'}</td><td>{float(r.get('latency_seconds',0)):.3f}s</td><td>{escape(str(r.get('output','')))}</td></tr>" for r in report.get('runs', []))
+        run_rows = "".join(f"<tr><td>{escape(str(r.get('test_id','')))}</td><td>{escape(str(r.get('run_number', '')))}</td><td>{'PASS' if r.get('success') else 'FAIL'}</td><td>{float(r.get('latency_seconds',0)):.3f}s</td><td>{escape(str(r.get('output','')))}</td></tr>" for r in report.get('runs', []))
         breakdown = ", ".join(f"{escape(k)}: {v}" for k, v in failure_counts.most_common()) or "None"
         body = f"<div class='nav'><a href='/'>← Dashboard</a><h1>Evaluation #{record.id}</h1><p class='muted'>{escape(record.agent)}{(' v' + escape(record.version)) if record.version else ''} · {escape(record.created_at)}</p></div><div class='grid'><div class='card'>Reliability<div class='metric'>{record.reliability_score:.1f}</div></div><div class='card'>Task success<div class='metric'>{record.task_success:.1f}%</div></div><div class='card'>Consistency<div class='metric'>{record.consistency:.1f}%</div></div><div class='card'>Failed runs<div class='metric'>{record.failed_runs}</div></div></div><br><div class='card'><h2>Failure breakdown</h2><p>{breakdown}</p>{failure_html}</div><br><table class='table'><thead><tr><th>Test</th><th>Run</th><th>Status</th><th>Latency</th><th>Output</th></tr></thead><tbody>{run_rows}</tbody></table>"
-        return render_template_string(_page(body))
+        return _page(body)
 
     @app.get("/compare/<int:baseline_id>/<int:current_id>")
     def compare(baseline_id: int, current_id: int):
@@ -207,11 +217,14 @@ def create_app(db_path: str | Path = ".agent-reliability/history.db"):
         current_record = _record(history, current_id)
         if baseline_record is None or current_record is None:
             abort(404)
-        result = compare_reports(history.get(baseline_id), history.get(current_id))
-        changes = "".join(f"<tr><td>{escape(c.metric)}</td><td>{c.baseline:.1f}</td><td>{c.current:.1f}</td><td class='delta'>{c.delta:+.1f}</td><td>{'REGRESSION' if c.regressed else 'OK'}</td></tr>" for c in result.changes)
+        try:
+            result = compare_reports(history.get(baseline_id), history.get(current_id))
+        except ValueError as exc:
+            return _page(f"<div class='nav'><a href='/'>← Dashboard</a><h1>Incompatible reports</h1><p>{escape(str(exc))}</p></div>"), 400
+        changes = "".join(f"<tr><td>{escape(c.metric)}</td><td>{c.baseline:.1f}</td><td>{c.current:.1f}</td><td class='delta'>{c.delta:+.1f}</td><td>{'INFO' if c.metric == 'consistency' else ('REGRESSION' if c.regressed else 'OK')}</td></tr>" for c in result.changes)
         status = "PASS" if result.passed else "REGRESSION DETECTED"
         body = f"<div class='nav'><a href='/'>← Dashboard</a><h1>Evaluation comparison</h1><p class='muted'>#{baseline_id} → #{current_id}</p></div><div class='card'><h2>{status}</h2><p>Allowed metric drop: {result.threshold:.1f}</p></div><br><table class='table'><thead><tr><th>Metric</th><th>Baseline</th><th>Current</th><th>Delta</th><th>Status</th></tr></thead><tbody>{changes}</tbody></table>"
-        return render_template_string(_page(body))
+        return _page(body)
 
     @app.get("/api/evaluations")
     def api_evaluations():
