@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from .validation import validate_expected
+from .validation import same_value, validate_expected
 
 
 @dataclass
@@ -102,6 +102,6 @@ def _call_mismatches(got: ToolCall, wanted: dict[str, Any], index: int) -> list[
     for key, value in wanted.get("arguments", {}).items():
         if key not in got.arguments:
             failures.append(f"tool call #{index} argument {key!r}: missing (expected {value!r})")
-        elif got.arguments[key] != value:
+        elif not same_value(got.arguments[key], value):
             failures.append(f"tool call #{index} argument {key!r}: expected {value!r}, got {got.arguments[key]!r}")
     return failures

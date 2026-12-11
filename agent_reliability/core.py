@@ -9,7 +9,7 @@ from typing import Any, Protocol
 from .failures import Failure, classify_failures
 from .judge import LLMJudgeEvaluator
 from .tools import ToolTrace, evaluate_tool_calls
-from .validation import case_fingerprints, validate_expected
+from .validation import case_fingerprints, same_value, validate_expected
 
 SCORING_VERSION = 2
 
@@ -86,13 +86,13 @@ class BasicEvaluator:
         for pattern in expected.get("regex", []):
             if not re.search(pattern, str(output), re.IGNORECASE | re.MULTILINE):
                 failures.append(f"regex did not match: {pattern!r}")
-        if "equals" in expected and output != expected["equals"]:
+        if "equals" in expected and not same_value(output, expected["equals"]):
             failures.append(f"expected exact output {expected['equals']!r}, got {output!r}")
         if "json_equals" in expected:
             wanted = expected["json_equals"]
             if not isinstance(output, dict):
                 failures.append("expected structured JSON output, got non-object output")
-            elif output != wanted:
+            elif not same_value(output, wanted):
                 failures.append(f"expected JSON {wanted!r}, got {output!r}")
         required_keys = expected.get("required_keys", [])
         if required_keys:

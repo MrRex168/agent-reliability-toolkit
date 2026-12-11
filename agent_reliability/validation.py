@@ -55,6 +55,32 @@ def validate_expected(expected):
             raise ValueError("judge.threshold must be a number between 0 and 1")
 
 
+def _validate_json(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError("assertion object keys must be strings")
+            _validate_json(item)
+    elif isinstance(value, list):
+        for item in value:
+            _validate_json(item)
+    elif value is not None and type(value) not in (str, bool, int, float):
+        raise ValueError("assertion values must be JSON-compatible")
+
+
+def same_value(actual, expected):
+    """Use JSON value equality, where booleans and numbers are distinct."""
+    if isinstance(expected, dict):
+        return (isinstance(actual, dict) and actual.keys() == expected.keys()
+                and all(same_value(actual[key], value) for key, value in expected.items()))
+    if isinstance(expected, list):
+        return (isinstance(actual, list) and len(actual) == len(expected)
+                and all(same_value(got, wanted) for got, wanted in zip(actual, expected)))
+    if isinstance(actual, bool) != isinstance(expected, bool):
+        return False
+    return actual == expected
+
+
 def case_fingerprints(cases):
     if not isinstance(cases, list) or not cases:
         raise ValueError("cases must be a nonempty list")
@@ -71,6 +97,7 @@ def case_fingerprints(cases):
         expected = case.get("expected")
         try:
             validate_expected(expected)
+            _validate_json(expected)
             canonical = json.dumps([prompt, expected], sort_keys=True, allow_nan=False)
         except (TypeError, ValueError, RecursionError) as exc:
             raise ValueError(f"case {test_id!r}: {exc}") from exc

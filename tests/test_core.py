@@ -142,3 +142,18 @@ def test_failed_tool_is_reported_without_explicit_tool_assertion():
 
     report = evaluate_cases(Agent(), [{"id": "lookup", "expected": {"equals": "ok"}}], 1)
     assert report.runs[0].failure_categories[0].category == FailureCategory.TOOL_EXECUTION_ERROR
+
+
+def test_json_objects_and_tool_arguments_distinguish_booleans_from_numbers():
+    class Agent:
+        def run(self, prompt):
+            return ToolTrace({"flags": [1]}, [ToolCall("lookup", {"flags": [1]})])
+
+    expected = {
+        "json_equals": {"flags": [True]},
+        "tool_calls": [{"name": "lookup", "arguments": {"flags": [True]}}],
+    }
+    report = evaluate_cases(Agent(), [{"id": "flags", "expected": expected}], 1)
+    assert {failure.category for failure in report.runs[0].failure_categories} == {
+        FailureCategory.STRUCTURED_OUTPUT_ERROR, FailureCategory.TOOL_ARGUMENT_ERROR,
+    }

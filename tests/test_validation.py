@@ -14,7 +14,7 @@ class NoExecution:
     {"regex": ["["]}, {"required_keys": []}, {"json_equals": []},
     {"tool_calls": []}, {"tool_calls": [{"arguments": {}}]},
     {"tool_calls": [{"name": "lookup", "arguments": []}]},
-    {"tool_call_mode": "exact"}, {"tool_names": []},
+    {"tool_call_mode": "exact"}, {"tool_names": []}, {"equals": {1: "ambiguous key"}},
     {"judge": {}}, {"judge": {"criteria": "quality", "threshold": float("nan")}},
 ])
 def test_malformed_assertions_fail_before_running(expected):
